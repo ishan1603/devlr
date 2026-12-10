@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   applyMigrations,
   as,
+  asService,
   closeDatabase,
   createUser,
   db,
@@ -65,6 +66,52 @@ describe("migrations", () => {
     );
     assert.deepEqual(unprotected, [], "a table without RLS is readable by anyone holding the anon key");
   });
+});
+
+test("Company Radar exposes only feed-backed updates and preserves follows when merging the duplicate seed", async () => {
+  await db.exec("begin");
+  try {
+    const reader = await createUser();
+    const [company] = await rows<{ id: number }>("select id from public.companies where slug = 'supabase'");
+    const [duplicate] = await rows<{ id: number }>("select id from public.companies where slug = 'supabase-1'");
+    await db.query("insert into public.user_companies (user_id, company_id) values ($1, $2)", [reader, duplicate.id]);
+    await db.query(
+      `insert into public.company_updates (company_id, kind, title, url, source_feed_url)
+       values ($1, 'shipped', 'Legacy placeholder', 'https://supabase.com/blog/new-feature-123', null),
+              ($1, 'wrote', 'Official post', 'https://supabase.com/blog/official', 'https://supabase.com/rss.xml')`,
+      [company.id]
+    );
+
+    await applyMigrations();
+    await applyMigrations();
+
+    assert.deepEqual(await as(reader, () => rows("select company_id from public.user_companies")), [{ company_id: company.id }]);
+    assert.deepEqual(await as(null, () => rows("select title from public.company_updates")), [{ title: "Official post" }]);
+    assert.deepEqual(await rows("select title from public.company_updates order by title"), [
+      { title: "Legacy placeholder" }, { title: "Official post" },
+    ]);
+  } finally {
+    await db.exec("rollback");
+  }
+});
+
+test("Release Radar exposes verified notes after migration replay and keeps one row per package version", async () => {
+  await db.exec("begin");
+  try {
+    await db.exec(`insert into public.package_releases (ecosystem, name, version, release_notes_md)
+      values ('npm', 'radar-test', '2.0.0', 'Generated placeholder'), ('npm', 'radar-test', '3.0.0', 'Old placeholder')`);
+    await asService(() => db.exec(`insert into public.package_releases (ecosystem, name, version, release_notes_md, url, source_url)
+      values ('npm', 'radar-test', '2.0.0', 'Official notes', 'https://github.com/example/radar-test/releases/tag/v2.0.0',
+              'https://registry.npmjs.org/radar-test')
+      on conflict (ecosystem, name, version) do update set release_notes_md = excluded.release_notes_md,
+          url = excluded.url, source_url = excluded.source_url`));
+    await applyMigrations();
+    assert.deepEqual(await as(null, () => rows(
+      "select version, release_notes_md from public.package_releases where name = 'radar-test'"
+    )), [{ version: "2.0.0", release_notes_md: "Official notes" }]);
+  } finally {
+    await db.exec("rollback");
+  }
 });
 
 describe("profiles", () => {

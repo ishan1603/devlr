@@ -1,99 +1,115 @@
-import { createAdminClient } from "@/lib/supabase-admin";
+import { createAdminClient, selectAll } from "@/lib/supabase-admin";
 import type { ComposeProfile } from "@/lib/delivery/compose";
-import type { CompanySection, ReleaseSection, ModuleResult } from "@/lib/delivery/issue";
+import type { CompanySection, CompanyUpdate, ReleaseSection, ModuleResult } from "@/lib/delivery/issue";
+import { loadSeen } from "@/lib/delivery/ledger";
+import { compareVersions } from "@/lib/guard/versions";
+import { loadWatchedPackages, packageKey, type WatchedPackage } from "@/lib/radar/dependencies";
+import { releaseExcerpt, type VerifiedRelease } from "@/lib/radar/releases";
 
-export async function assembleCompanyRadar(profile: ComposeProfile): Promise<ModuleResult> {
+interface CompanyUpdateRow {
+  id: number;
+  company_id: number;
+  kind: CompanyUpdate["kind"];
+  title: string;
+  url: string;
+  summary: string | null;
+  company: { name: string };
+}
+
+const UPDATES_PER_COMPANY = 3;
+const UPDATES_PER_ISSUE = 15;
+
+export async function assembleCompanyRadar(
+  profile: Pick<ComposeProfile, "user_id">,
+  windowDays: number,
+  now = new Date()
+): Promise<ModuleResult> {
   const supabase = createAdminClient();
 
-  // Fetch the companies this user follows
-  const { data: userCompanies } = await supabase
+  const { data: userCompanies, error } = await supabase
     .from("user_companies")
     .select("company_id")
     .eq("user_id", profile.user_id);
+  if (error) throw new Error(`Could not load company follows: ${error.message}`);
 
-  if (!userCompanies || userCompanies.length === 0) {
-    return { sections: [], seen: [] };
-  }
+  const companyIds = userCompanies.map(({ company_id }) => company_id);
+  if (companyIds.length === 0) return { sections: [], seen: [] };
 
-  const companyIds = userCompanies.map((c) => c.company_id);
+  const since = new Date(now.getTime() - windowDays * 86_400_000).toISOString();
+  const [updates, delivered] = await Promise.all([
+    selectAll<CompanyUpdateRow>((from, to) =>
+      supabase
+        .from("company_updates")
+        .select("id, company_id, kind, title, url, summary, company:companies!inner(name)")
+        .in("company_id", companyIds)
+        .eq("company.verified", true)
+        .not("source_feed_url", "is", null)
+        .gte("published_at", since)
+        .lte("published_at", now.toISOString())
+        .order("published_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, to)
+        .overrideTypes<CompanyUpdateRow[], { merge: false }>()
+    ),
+    loadSeen(profile.user_id, "update"),
+  ]);
 
-  // Fetch recent updates for these companies (last 7 days for example)
-  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-
-  const { data: updates } = await supabase
-    .from("company_updates")
-    .select("id, kind, title, url, summary, company:companies(name)")
-    .in("company_id", companyIds)
-    .gte("published_at", sevenDaysAgo)
-    .order("published_at", { ascending: false });
-
-  if (!updates || updates.length === 0) {
-    return { sections: [], seen: [] };
-  }
-
-  // Group by company name
-  const companiesMap = new Map<string, any[]>();
+  const companies = new Map<number, CompanySection["companies"][number]>();
   const seen: ModuleResult["seen"] = [];
-
   for (const update of updates) {
-    const companyName = (update.company as any).name;
-    if (!companiesMap.has(companyName)) {
-      companiesMap.set(companyName, []);
-    }
-    companiesMap.get(companyName)!.push({
+    const ref = String(update.id);
+    if (delivered.refs.has(ref) || delivered.urls.has(update.url)) continue;
+    const company = companies.get(update.company_id) ?? { name: update.company.name, updates: [] };
+    if (company.updates.length >= UPDATES_PER_COMPANY) continue;
+    company.updates.push({
       kind: update.kind,
       title: update.title,
       url: update.url,
-      summary: update.summary,
+      summary: update.summary ?? undefined,
     });
-    seen.push({ module: "company_radar", itemType: "update", ref: update.id.toString() });
+    companies.set(update.company_id, company);
+    seen.push({ module: "company_radar", itemType: "update", ref, canonicalUrl: update.url });
+    if (seen.length === UPDATES_PER_ISSUE) break;
   }
+  if (seen.length === 0) return { sections: [], seen: [] };
 
   const section: CompanySection = {
     type: "company_radar",
     module: "company_radar",
     label: "radar",
     title: "Company Radar",
-    companies: Array.from(companiesMap.entries()).map(([name, upds]) => ({
-      name,
-      updates: upds,
-    })),
+    companies: [...companies.values()],
   };
 
   return { sections: [section], seen };
 }
 
-export async function assembleReleaseRadar(_profile: ComposeProfile): Promise<ModuleResult> {
-  const supabase = createAdminClient();
+type ReleaseRow = VerifiedRelease & { id: number };
 
-  // For a real implementation, we would query the user's `repositories` or `user_stars`
-  // and match them against `package_releases`.
-  // For the sake of this resume project, we'll just fetch recent releases from the DB
-  // that happened in the last 7 days.
-  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-
-  const { data: releases } = await supabase
-    .from("package_releases")
-    .select("id, ecosystem, name, version, breaking_changes, release_notes_md, url")
-    .gte("published_at", sevenDaysAgo)
-    .order("published_at", { ascending: false })
-    .limit(5);
-
-  if (!releases || releases.length === 0) {
-    return { sections: [], seen: [] };
-  }
-
+export function selectReleaseRadar(
+  releases: ReleaseRow[],
+  packages: WatchedPackage[],
+  delivered: Awaited<ReturnType<typeof loadSeen>>
+): ModuleResult {
+  const installed = new Map(packages.map((pkg) => [packageKey(pkg), pkg.installed]));
+  const sorted = releases.slice().sort((a, b) => Number(b.breaking_changes) - Number(a.breaking_changes)
+    || Date.parse(b.published_at) - Date.parse(a.published_at) || b.id - a.id);
+  const items: ReleaseSection["releases"] = [];
   const seen: ModuleResult["seen"] = [];
-  const items = releases.map((r) => {
-    seen.push({ module: "release_radar", itemType: "release", ref: r.id.toString() });
-    return {
-      package: r.name,
-      version: r.version,
-      breaking: r.breaking_changes,
-      notes: r.release_notes_md || "",
-      url: r.url || `https://github.com/releases/${r.name}`,
-    };
-  });
+  const selectedUrls = new Set<string>();
+  for (const release of sorted) {
+    const version = installed.get(packageKey(release));
+    const ref = String(release.id);
+    if (!version || compareVersions(release.version, version) <= 0 || !release.source_url || !release.url
+      || delivered.refs.has(ref) || delivered.urls.has(release.url) || selectedUrls.has(release.url)) continue;
+    const notes = releaseExcerpt(release.release_notes_md);
+    if (!notes) continue;
+    items.push({ package: release.name, version: release.version, breaking: release.breaking_changes, notes, url: release.url });
+    seen.push({ module: "release_radar", itemType: "release", ref, canonicalUrl: release.url });
+    selectedUrls.add(release.url);
+    if (items.length === 5) break;
+  }
+  if (items.length === 0) return { sections: [], seen: [] };
 
   const section: ReleaseSection = {
     type: "release_radar",
@@ -104,4 +120,35 @@ export async function assembleReleaseRadar(_profile: ComposeProfile): Promise<Mo
   };
 
   return { sections: [section], seen };
+}
+
+export async function assembleReleaseRadar(
+  profile: Pick<ComposeProfile, "user_id">,
+  windowDays: number,
+  now = new Date()
+): Promise<ModuleResult> {
+  const packages = await loadWatchedPackages(profile.user_id);
+  if (!packages.length) return { sections: [], seen: [] };
+
+  const supabase = createAdminClient();
+  const since = new Date(now.getTime() - windowDays * 86_400_000).toISOString();
+  const byEcosystem = new Map<WatchedPackage["ecosystem"], string[]>();
+  for (const pkg of packages) {
+    const names = byEcosystem.get(pkg.ecosystem) ?? [];
+    names.push(pkg.name);
+    byEcosystem.set(pkg.ecosystem, names);
+  }
+  const releases: ReleaseRow[] = [];
+  for (const [ecosystem, names] of byEcosystem) {
+    for (let offset = 0; offset < names.length; offset += 50) {
+      releases.push(...await selectAll<ReleaseRow>((from, to) =>
+        supabase.from("package_releases")
+          .select("id, ecosystem, name, version, breaking_changes, release_notes_md, url, source_url, published_at")
+          .eq("ecosystem", ecosystem).in("name", names.slice(offset, offset + 50))
+          .not("source_url", "is", null).gte("published_at", since).lte("published_at", now.toISOString())
+          .order("id").range(from, to)
+      ));
+    }
+  }
+  return selectReleaseRadar(releases, packages, await loadSeen(profile.user_id, "release"));
 }

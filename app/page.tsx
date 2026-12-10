@@ -62,14 +62,14 @@ const MODULES = [
     icon: Building2,
     name: "Company Radar",
     live: true,
-    body: "What the companies you follow shipped, wrote and open-sourced.",
-    detail: "shipped  ·  wrote  ·  in the news",
+    body: "New posts, changelog entries and releases from the companies you follow.",
+    detail: "official blogs  ·  changelogs",
   },
   {
     icon: Rocket,
     name: "Release Radar",
     live: true,
-    body: "Release notes for your dependencies and starred repos, with breaking changes called out.",
+    body: "Official release notes for dependencies in the repos you watch, with breaking changes called out.",
     detail: "breaking changes first",
   },
 ];
